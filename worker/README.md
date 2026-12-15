@@ -10,10 +10,18 @@
 cd worker
 npx wrangler login                      # 浏览器授权
 npx wrangler d1 create nyc-orders       # 建库，把返回的 database_id 填进 wrangler.toml
-npx wrangler d1 execute nyc-orders --file=./schema.sql --remote   # 建表 + 默认配置
-npx wrangler secret put AGENT_KEY       # 店里设备取单的口令，别用默认值
+npx wrangler d1 execute nyc-orders --file=./schema.sql --remote   # 建表 + 默认配置（新库）
+# 若是从旧单店库升级到多租户（请按顺序快速切换）：
+# npx wrangler d1 export nyc-orders --remote --output backup-before-mt.sql
+# npx wrangler d1 execute nyc-orders --file=./migrations/001_multi_tenant.sql --remote
+npx wrangler secret put AGENT_KEY       # 店里 Store 1（legacy 根路径）取单口令，别用默认值
+npx wrangler secret put ADMIN_KEY       # 多租户开店管理口令（POST/GET /api/admin/stores 用；未配则 fail-closed 403）
 npx wrangler deploy                     # 拿到 https://nyc-delivery-orders.<你的子域>.workers.dev
 ```
+
+多租户说明：
+- 根路径 `/` 默认对应 `legacy` 店铺（Store 1），继续用 `AGENT_KEY`，老平板无需改配置。
+- 新开独立店铺通过 `POST /api/admin/stores`（请求头带 `x-admin-key: <ADMIN_KEY>`）注册 `{ slug, name, agentKey }`，库内只存 SHA-256 哈希；该店后续走 `/s/<slug>/api/...`（TabPOS 把站点 URL 设为 `https://<worker>/s/<slug>`，顾客点单页加 `?store=<slug>`，看板走 `/s/<slug>/dashboard`）。
 
 前端（Cloudflare Pages 或 GitHub Pages）只需要把 API 地址填成上面这个 Worker 域名。
 

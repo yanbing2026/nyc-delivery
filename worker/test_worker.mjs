@@ -461,7 +461,7 @@ check("state push then read back round-trips",
   stateAfter.ok === true && stateAfter.state?.battery === 100 && stateAfter.state?.printer === "connected",
   stateAfter);
 
-db.prepare("INSERT INTO settings (key, value) VALUES ('agent_state', 'invalid-json') ON CONFLICT(key) DO UPDATE SET value = 'invalid-json'").run();
+db.prepare("INSERT INTO settings (tenant_id, key, value) VALUES ('legacy', 'agent_state', 'invalid-json') ON CONFLICT(tenant_id, key) DO UPDATE SET value = 'invalid-json'").run();
 const unparseableState = (await agent("/api/pos/state")).data;
 check("unparseable state returns null", unparseableState.ok === true && unparseableState.state === null, unparseableState);
 
@@ -831,11 +831,11 @@ console.log("== 15. D1 变量上限 / 查询次数 / 原子发布回归 ==");
     ],
   }});
   const setting = (key) => {
-    const r = db.prepare("SELECT value FROM settings WHERE key = ?").get(key);
+    const r = db.prepare("SELECT value FROM settings WHERE tenant_id = 'legacy' AND key = ?").get(key);
     return r ? r.value : null;
   };
   const imagesSnap = () => JSON.stringify(
-    db.prepare("SELECT id, mime, data, updated_at FROM menu_images ORDER BY id").all().map((r) => ({ ...r }))
+    db.prepare("SELECT tenant_id, id, mime, data, updated_at FROM menu_images WHERE tenant_id = 'legacy' ORDER BY id").all().map((r) => ({ ...r }))
   );
   const beforeSnap = {
     shop: setting("shop"),
@@ -916,6 +916,324 @@ console.log("== 15. D1 变量上限 / 查询次数 / 原子发布回归 ==");
   check("超过 8MB 的发布请求 → HTTP 413 + ok:false",
     over.status === 413 && over.data && over.data.ok === false,
     { status: over.status, data: typeof over.data === "string" ? over.data.slice(0, 80) : over.data });
+}
+
+console.log("== 16. 多租户隔离与零停机迁移 ==");
+{
+  const envAdmin = { ...env, ADMIN_KEY: "admin-secret" };
+  const adminCall = async (path, { method = "GET", body, headers = {}, targetEnv = envAdmin } = {}) => {
+    const req = new Request("https://api.example.com" + path, {
+      method,
+      headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const res = await worker.fetch(req, targetEnv);
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = text; }
+    return { status: res.status, data };
+  };
+  const storeAgent = (slug, key, path, opts = {}) =>
+    call("/s/" + slug + path, { ...opts, headers: { "x-agent-key": key, ...(opts.headers || {}) } });
+
+  // a) Admin store API
+  const noAdminKey = await adminCall("/api/admin/stores");
+  const wrongAdminKey = await adminCall("/api/admin/stores", { headers: { "x-admin-key": "wrong" } });
+  const agentAsAdmin = await adminCall("/api/admin/stores", { headers: { "x-admin-key": env.AGENT_KEY } });
+  const noAdminEnv = await adminCall("/api/admin/stores", { headers: { "x-admin-key": "admin-secret" }, targetEnv: env });
+  check("Admin API：缺 key / 错 key / 用 AGENT_KEY / 未配置 env.ADMIN_KEY 全部 403",
+    noAdminKey.status === 403 && wrongAdminKey.status === 403 &&
+    agentAsAdmin.status === 403 && noAdminEnv.status === 403,
+    { noAdminKey: noAdminKey.status, wrongAdminKey: wrongAdminKey.status,
+      agentAsAdmin: agentAsAdmin.status, noAdminEnv: noAdminEnv.status });
+
+  const createA = await adminCall("/api/admin/stores", {
+    method: "POST", headers: { "x-admin-key": "admin-secret" },
+    body: { slug: "store-a", name: "Store A", agentKey: "key-a" },
+  });
+  const createB = await adminCall("/api/admin/stores", {
+    method: "POST", headers: { "x-admin-key": "admin-secret" },
+    body: { slug: "store-b", name: "Store B", agentKey: "key-b" },
+  });
+  const createOff = await adminCall("/api/admin/stores", {
+    method: "POST", headers: { "x-admin-key": "admin-secret" },
+    body: { slug: "store-off", name: "Off Store", agentKey: "key-off", status: "disabled" },
+  });
+  const listStores = await adminCall("/api/admin/stores", { headers: { "x-admin-key": "admin-secret" } });
+  const storeAHash = db.prepare("SELECT key_hash FROM stores WHERE slug = 'store-a'").get()?.key_hash || "";
+  check("Admin API：创建 store-a/store-b 成功，响应不暴露 key_hash，库里只存 SHA-256",
+    createA.status === 200 && createA.data.ok === true &&
+    createB.status === 200 && createB.data.ok === true &&
+    createOff.status === 200 && createOff.data.ok === true &&
+    !JSON.stringify(createA.data).includes("key_hash") &&
+    !JSON.stringify(createB.data).includes("key_hash") &&
+    !JSON.stringify(listStores.data).includes("key_hash") &&
+    listStores.data.ok === true &&
+    listStores.data.stores.some((s) => s.slug === "store-a") &&
+    listStores.data.stores.some((s) => s.slug === "store-b") &&
+    storeAHash !== "key-a" && /^[0-9a-f]{64}$/i.test(storeAHash),
+    { a: createA.status, b: createB.status, off: createOff.status, list: listStores.status,
+      listHasKeyHash: JSON.stringify(listStores.data).includes("key_hash"), storeAHash });
+
+  // b) Auth isolation matrix
+  const rootRejectA = await call("/api/report/verify", { headers: { "x-agent-key": "key-a" } });
+  const rootAcceptLegacy = await agent("/api/report/verify");
+  const aAccept = await storeAgent("store-a", "key-a", "/api/report/verify");
+  const aRejectLegacy = await storeAgent("store-a", env.AGENT_KEY, "/api/report/verify");
+  const aRejectB = await storeAgent("store-a", "key-b", "/api/report/verify");
+  const bAccept = await storeAgent("store-b", "key-b", "/api/report/verify");
+  const bRejectA = await storeAgent("store-b", "key-a", "/api/report/verify");
+  const unknownStore = await call("/s/no-such-store/api/config");
+  const disabledStore = await call("/s/store-off/api/config");
+  check("鉴权隔离矩阵：根只认 legacy key，/s/store-a 只认 key-a，/s/store-b 只认 key-b",
+    rootRejectA.status === 403 && rootAcceptLegacy.status === 200 &&
+    aAccept.status === 200 && aRejectLegacy.status === 403 && aRejectB.status === 403 &&
+    bAccept.status === 200 && bRejectA.status === 403,
+    { rootRejectA: rootRejectA.status, rootAcceptLegacy: rootAcceptLegacy.status,
+      aAccept: aAccept.status, aRejectLegacy: aRejectLegacy.status, aRejectB: aRejectB.status,
+      bAccept: bAccept.status, bRejectA: bRejectA.status });
+  check("未知店铺 / 已停用店铺 → 404",
+    unknownStore.status === 404 && disabledStore.status === 404,
+    { unknownStore: unknownStore.status, disabledStore: disabledStore.status });
+
+  // c) Data & overlapping item-ID isolation
+  const mkJpeg = (tag) => new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0, tag, 0x11, 0x22, 0x33, 0xFF, 0xD9]);
+  const legacyImgBytes = mkJpeg(0x01);
+  const aImgBytes = mkJpeg(0x02);
+  const bImgBytes = mkJpeg(0x03);
+  const imgDataUrl = (bytes) => "data:image/jpeg;base64," + Buffer.from(bytes).toString("base64");
+  const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const fetchImg = async (path) => {
+    const res = await worker.fetch(new Request("https://api.example.com" + path), env);
+    return { status: res.status, bytes: new Uint8Array(await res.arrayBuffer()) };
+  };
+
+  const pubLegacy = await agent("/api/pos/publish", { method: "POST", body: {
+    shop: { companyName: "Legacy Shop", companyPhone: "111-111-1111", notice: "Legacy notice" },
+    categories: [{ name: "LegacyCat", ord: 0 }],
+    items: [{ id: "1", name: "Legacy Dish", price: 11, category: "LegacyCat", available: 1, publish: 1, image: imgDataUrl(legacyImgBytes) }],
+  }});
+  const pubA = await storeAgent("store-a", "key-a", "/api/pos/publish", { method: "POST", body: {
+    shop: { companyName: "Store A Shop", companyPhone: "222-222-2222", notice: "Store A notice" },
+    categories: [{ name: "StoreACat", ord: 0 }],
+    items: [{ id: "1", name: "Store A Dish", price: 22, category: "StoreACat", available: 1, publish: 1, image: imgDataUrl(aImgBytes) }],
+  }});
+  const pubB = await storeAgent("store-b", "key-b", "/api/pos/publish", { method: "POST", body: {
+    shop: { companyName: "Store B Shop", companyPhone: "333-333-3333", notice: "Store B notice" },
+    categories: [{ name: "StoreBCat", ord: 0 }],
+    items: [{ id: "1", name: "Store B Dish", price: 33, category: "StoreBCat", available: 1, publish: 1, image: imgDataUrl(bImgBytes) }],
+  }});
+  const cfgLegacy = (await call("/api/config")).data;
+  const cfgA = (await call("/s/store-a/api/config")).data;
+  const cfgB = (await call("/s/store-b/api/config")).data;
+  const item1 = (cfg) => cfg.menu.flatMap((c) => c.items).find((it) => it.id === "1");
+  check("三店同名 id=1 的菜单/价格/店名/说明互不串",
+    pubLegacy.data.ok && pubA.data.ok && pubB.data.ok &&
+    cfgLegacy.ok && cfgLegacy.shop.name === "Legacy Shop" && cfgLegacy.shop.notice === "Legacy notice" &&
+    item1(cfgLegacy)?.name === "Legacy Dish" && item1(cfgLegacy)?.price === 11 &&
+    cfgA.ok && cfgA.shop.name === "Store A Shop" && cfgA.shop.notice === "Store A notice" &&
+    item1(cfgA)?.name === "Store A Dish" && item1(cfgA)?.price === 22 &&
+    cfgB.ok && cfgB.shop.name === "Store B Shop" && cfgB.shop.notice === "Store B notice" &&
+    item1(cfgB)?.name === "Store B Dish" && item1(cfgB)?.price === 33,
+    { legacy: [cfgLegacy.shop?.name, item1(cfgLegacy)?.name, item1(cfgLegacy)?.price],
+      a: [cfgA.shop?.name, item1(cfgA)?.name, item1(cfgA)?.price],
+      b: [cfgB.shop?.name, item1(cfgB)?.name, item1(cfgB)?.price] });
+
+  const imgLegacy = await fetchImg("/api/menu/image/1");
+  const imgA = await fetchImg("/s/store-a/api/menu/image/1");
+  const imgB = await fetchImg("/s/store-b/api/menu/image/1");
+  check("三店同名菜品 id=1 的图片字节严格隔离（各自返回自己的 JPEG 字节）",
+    imgLegacy.status === 200 && sameBytes(imgLegacy.bytes, legacyImgBytes) &&
+    imgA.status === 200 && sameBytes(imgA.bytes, aImgBytes) &&
+    imgB.status === 200 && sameBytes(imgB.bytes, bImgBytes),
+    { legacy: [imgLegacy.status, imgLegacy.bytes.length], a: [imgA.status, imgA.bytes.length], b: [imgB.status, imgB.bytes.length] });
+
+  const pubBNoImg = await storeAgent("store-b", "key-b", "/api/pos/publish", { method: "POST", body: {
+    shop: { companyName: "Store B Shop", companyPhone: "333-333-3333", notice: "Store B notice" },
+    categories: [{ name: "StoreBCat", ord: 0 }],
+    items: [{ id: "1", name: "Store B Dish", price: 33, category: "StoreBCat", available: 1, publish: 1 }],
+  }});
+  const imgBAfter = await fetchImg("/s/store-b/api/menu/image/1");
+  const imgLegacyAfter = await fetchImg("/api/menu/image/1");
+  const imgAAfter = await fetchImg("/s/store-a/api/menu/image/1");
+  check("Store B 重发布去掉 id=1 图片 → 仅 B 取图 404，Legacy 与 Store A 仍 200 且字节不变",
+    pubBNoImg.data.ok === true &&
+    imgBAfter.status === 404 &&
+    imgLegacyAfter.status === 200 && sameBytes(imgLegacyAfter.bytes, legacyImgBytes) &&
+    imgAAfter.status === 200 && sameBytes(imgAAfter.bytes, aImgBytes),
+    { b: imgBAfter.status, legacy: imgLegacyAfter.status, a: imgAAfter.status });
+
+  // d) Orders, summary, commands, state, dashboard isolation
+  const orderA = await call("/s/store-a/api/order", { method: "POST", body: {
+    items: [{ id: "1", qty: 1 }], pickup: true, pickup_at: defaultPickupAt(),
+    customer: "Store A 客", phone: "917-555-0001",
+  }});
+  const orderB = await call("/s/store-b/api/order", { method: "POST", body: {
+    items: [{ id: "1", qty: 1 }], pickup: true, pickup_at: defaultPickupAt(),
+    customer: "Store B 客", phone: "917-555-0002",
+  }});
+  check("Store A / Store B 各自下单成功且订单号不同",
+    orderA.data.ok && orderB.data.ok && orderA.data.order.no !== orderB.data.order.no,
+    { a: orderA.data.error || orderA.data.order?.no, b: orderB.data.error || orderB.data.order?.no });
+
+  const pendingA = await storeAgent("store-a", "key-a", "/api/agent/pending");
+  const pendingB = await storeAgent("store-b", "key-b", "/api/agent/pending");
+  check("待处理订单按租户隔离",
+    pendingA.data.ok && pendingA.data.order?.no === orderA.data.order.no &&
+    pendingB.data.ok && pendingB.data.order?.no === orderB.data.order.no &&
+    pendingA.data.order?.customer === "Store A 客" &&
+    pendingB.data.order?.customer === "Store B 客",
+    { a: pendingA.data.order?.no, b: pendingB.data.order?.no });
+
+  const crossMutate = await storeAgent("store-a", "key-a", "/api/agent/status", {
+    method: "POST", body: { id: orderB.data.order.no, status: "printed" },
+  });
+  check("Store A 不能改 Store B 的订单 → 404", crossMutate.status === 404, crossMutate);
+
+  const summaryA = await storeAgent("store-a", "key-a", "/api/report/summary");
+  const summaryB = await storeAgent("store-b", "key-b", "/api/report/summary");
+  check("report/summary 按租户隔离（各只统计本店 1 单）",
+    summaryA.data.ok && summaryA.data.summary?.orders === 1 &&
+    summaryB.data.ok && summaryB.data.summary?.orders === 1,
+    { a: summaryA.data.summary, b: summaryB.data.summary });
+
+  const cmdA = await storeAgent("store-a", "key-a", "/api/pos/command", {
+    method: "POST", body: { cmd: "ping", args: { who: "A" } },
+  });
+  const cmdB = await storeAgent("store-b", "key-b", "/api/pos/command", {
+    method: "POST", body: { cmd: "ping", args: { who: "B" } },
+  });
+  const cmdsA = await storeAgent("store-a", "key-a", "/api/pos/command");
+  const cmdsB = await storeAgent("store-b", "key-b", "/api/pos/command");
+  const idsA = (cmdsA.data.commands || []).map((c) => c.id);
+  const idsB = (cmdsB.data.commands || []).map((c) => c.id);
+  check("pos/command 队列按租户隔离",
+    cmdA.data.ok && cmdB.data.ok &&
+    idsA.includes(cmdA.data.id) && !idsA.includes(cmdB.data.id) &&
+    idsB.includes(cmdB.data.id) && !idsB.includes(cmdA.data.id),
+    { cmdA: cmdA.data.id, cmdB: cmdB.data.id, idsA, idsB });
+
+  await storeAgent("store-a", "key-a", "/api/agent/state", { method: "POST", body: { companyName: "State A", marker: "A" } });
+  await storeAgent("store-b", "key-b", "/api/agent/state", { method: "POST", body: { companyName: "State B", marker: "B" } });
+  const stateA = await storeAgent("store-a", "key-a", "/api/pos/state");
+  const stateB = await storeAgent("store-b", "key-b", "/api/pos/state");
+  const stateRoot = await agent("/api/pos/state");
+  check("pos/state 快照按租户隔离（根店不被 A/B 覆盖）",
+    stateA.data.ok && stateA.data.state?.companyName === "State A" && stateA.data.state?.marker === "A" &&
+    stateB.data.ok && stateB.data.state?.companyName === "State B" && stateB.data.state?.marker === "B" &&
+    stateRoot.data.ok && stateRoot.data.state?.companyName !== "State A" && stateRoot.data.state?.companyName !== "State B",
+    { a: stateA.data.state, b: stateB.data.state, root: stateRoot.data.state?.companyName });
+
+  const dashBRes = await worker.fetch(new Request("https://api.example.com/s/store-b/dashboard"), env);
+  const dashBHtml = await dashBRes.text();
+  check("Store B dashboard 注入 /s/store-b API 前缀、独立存储键与 #key= 直通链接",
+    dashBRes.status === 200 &&
+    dashBHtml.includes('"/s/store-b"') &&
+    dashBHtml.includes("tabpos_agent_key:/s/store-b") &&
+    dashBHtml.includes('"#key="'),
+    { status: dashBRes.status, hasApiBase: dashBHtml.includes('"/s/store-b"'),
+      hasStorageKey: dashBHtml.includes("tabpos_agent_key:/s/store-b"),
+      hasHashKey: dashBHtml.includes('"#key="') });
+
+  const adminOnTenant = await adminCall("/s/store-a/api/admin/stores", { headers: { "x-admin-key": "admin-secret" } });
+  const adminLegacyMut = await adminCall("/api/admin/stores", {
+    method: "POST", headers: { "x-admin-key": "admin-secret" },
+    body: { slug: "legacy", name: "Hack", agentKey: "new-key" },
+  });
+  const disableNoKey = await adminCall("/api/admin/stores", {
+    method: "POST", headers: { "x-admin-key": "admin-secret" },
+    body: { slug: "store-b", status: "disabled" },
+  });
+  const cfgBDisabled = await call("/s/store-b/api/config");
+  const enableNoKey = await adminCall("/api/admin/stores", {
+    method: "POST", headers: { "x-admin-key": "admin-secret" },
+    body: { slug: "store-b", status: "active" },
+  });
+  const bAfterReenable = await storeAgent("store-b", "key-b", "/api/report/verify");
+  check("Admin 防护：租户路径禁止 admin 接口、禁止篡改 legacy、只改状态不丢原 key",
+    adminOnTenant.status === 404 &&
+    adminLegacyMut.status === 400 &&
+    disableNoKey.data.ok === true &&
+    cfgBDisabled.status === 404 &&
+    enableNoKey.data.ok === true &&
+    bAfterReenable.status === 200,
+    { adminOnTenant: adminOnTenant.status, adminLegacyMut: adminLegacyMut.status,
+      cfgBDisabled: cfgBDisabled.status, bAfterReenable: bAfterReenable.status });
+
+  // e) Real additive migration test: pre-Phase-2 schema + legacy data → 001_multi_tenant.sql
+  const db2 = new DatabaseSync(":memory:");
+  db2.exec(`
+    CREATE TABLE orders (
+      id TEXT PRIMARY KEY, created_at TEXT NOT NULL, source TEXT DEFAULT 'web',
+      customer TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '', borough TEXT DEFAULT '',
+      distance_miles REAL, drive_minutes INTEGER, eta_minutes INTEGER, remark TEXT DEFAULT '',
+      items TEXT NOT NULL, subtotal REAL NOT NULL DEFAULT 0, tax REAL NOT NULL DEFAULT 0,
+      tax_rate REAL NOT NULL DEFAULT 0, tip REAL NOT NULL DEFAULT 0, delivery_fee REAL NOT NULL DEFAULT 0,
+      discount REAL DEFAULT 0, total REAL NOT NULL DEFAULT 0, pay_type TEXT DEFAULT '现金 Cash（送到付）',
+      pickup INTEGER NOT NULL DEFAULT 0, pickup_at TEXT DEFAULT '', paid INTEGER NOT NULL DEFAULT 0,
+      paid_at TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', needs_manual_review INTEGER NOT NULL DEFAULT 0,
+      taken_at TEXT DEFAULT '', printed_at TEXT DEFAULT '', done_at TEXT DEFAULT '', error TEXT DEFAULT '',
+      cash_collected REAL, synced_at TEXT DEFAULT ''
+    );
+    CREATE INDEX idx_orders_status ON orders(status, created_at);
+    CREATE INDEX idx_orders_created ON orders(created_at);
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE hits (ip TEXT NOT NULL, ts INTEGER NOT NULL);
+    CREATE INDEX idx_hits ON hits(ip, ts);
+    CREATE TABLE commands (id TEXT PRIMARY KEY, created_at TEXT, cmd TEXT, args TEXT, status TEXT, result TEXT, updated_at TEXT);
+    CREATE TABLE menu_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL);
+  `);
+  const oldOrderId = "260101000000001";
+  const oldDeliveryVal = JSON.stringify({ min_order: 18, free_miles: 5, restaurant_addr: "Old Addr" });
+  const oldShopVal = JSON.stringify({ name: "老店", phone: "917-555-0199", slogan: "老口号", notice: "老说明" });
+  const oldMenuVal = JSON.stringify([{ name: "老类", items: [{ id: "1", name: "老菜", en: "", desc: "", price: 9.5, available: true, publish: true }] }]);
+  const oldImgB64 = Buffer.from([0xFF, 0xD8, 0x11, 0x22, 0x33, 0xFF, 0xD9]).toString("base64");
+  db2.prepare("INSERT INTO settings (key, value) VALUES ('delivery', ?)").run(oldDeliveryVal);
+  db2.prepare("INSERT INTO settings (key, value) VALUES ('shop', ?)").run(oldShopVal);
+  db2.prepare("INSERT INTO settings (key, value) VALUES ('menu', ?)").run(oldMenuVal);
+  db2.prepare("INSERT INTO orders (id, created_at, customer, phone, items, subtotal, total, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(oldOrderId, "2026-01-01 12:00:00", "老顾客", "9175550100", '[{"id":"1","name":"老菜","qty":1,"price":9.5}]', 9.5, 9.5, "done");
+  db2.prepare("INSERT INTO commands (id, created_at, cmd, args, status) VALUES (?, ?, ?, ?, ?)")
+    .run("cmd-old", "2026-01-01 12:00:00", "ping", "{}", "done");
+  db2.prepare("INSERT INTO menu_images (id, mime, data, updated_at) VALUES (?, ?, ?, ?)")
+    .run("1", "image/jpeg", oldImgB64, "2026-01-01 12:00:00");
+
+  const migrationSql = readFileSync(new URL("./migrations/001_multi_tenant.sql", import.meta.url), "utf8");
+  db2.exec(migrationSql);
+
+  const legStore = db2.prepare("SELECT * FROM stores WHERE slug = 'legacy'").get();
+  const legOrder = db2.prepare("SELECT * FROM orders WHERE id = ?").get(oldOrderId);
+  const legSettingsRows = db2.prepare("SELECT tenant_id, key, value FROM settings WHERE tenant_id = 'legacy'").all();
+  const legSettingMap = Object.fromEntries(legSettingsRows.map((r) => [r.key, r.value]));
+  const legImg = db2.prepare("SELECT * FROM menu_images WHERE tenant_id = 'legacy' AND id = '1'").get();
+  const legCmd = db2.prepare("SELECT * FROM commands WHERE id = 'cmd-old'").get();
+  check("001 迁移保留全部 legacy 行（订单/设置/命令/图片）且 tenant_id 均为 legacy",
+    legStore && legStore.id === "legacy" && legStore.key_hash === "env:AGENT_KEY" &&
+    legOrder && legOrder.tenant_id === "legacy" && legOrder.customer === "老顾客" && legOrder.status === "done" &&
+    legSettingMap.delivery === oldDeliveryVal && legSettingMap.shop === oldShopVal && legSettingMap.menu === oldMenuVal &&
+    legImg && legImg.data === oldImgB64 &&
+    legCmd && legCmd.tenant_id === "legacy" && legCmd.status === "done",
+    { store: legStore?.id, order: legOrder && { tenant_id: legOrder.tenant_id, customer: legOrder.customer, status: legOrder.status },
+      settings: Object.keys(legSettingMap), img: legImg && legImg.data === oldImgB64, cmd: legCmd?.tenant_id });
+
+  const newImgB64 = Buffer.from([0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]).toString("base64");
+  let tenantBInsertOk = true, tenantBInsertErr = null;
+  try {
+    db2.prepare("INSERT INTO settings (tenant_id, key, value) VALUES (?, ?, ?)").run("store-b", "delivery", JSON.stringify({ min_order: 30 }));
+    db2.prepare("INSERT INTO settings (tenant_id, key, value) VALUES (?, ?, ?)").run("store-b", "shop", JSON.stringify({ name: "B店" }));
+    db2.prepare("INSERT INTO menu_images (tenant_id, id, mime, data, updated_at) VALUES (?, ?, ?, ?, ?)")
+      .run("store-b", "1", "image/jpeg", newImgB64, "2026-02-02 00:00:00");
+  } catch (e) { tenantBInsertOk = false; tenantBInsertErr = e.message; }
+  const deliveryRows = db2.prepare("SELECT tenant_id, value FROM settings WHERE key = 'delivery' ORDER BY tenant_id").all();
+  const img1Rows = db2.prepare("SELECT tenant_id, data FROM menu_images WHERE id = '1' ORDER BY tenant_id").all();
+  check("迁移后 Store B 可插入同名 settings.delivery 与重叠 menu_images.id='1'，与 legacy 并存无主键冲突",
+    tenantBInsertOk &&
+    deliveryRows.length === 2 &&
+    deliveryRows.some((r) => r.tenant_id === "legacy" && r.value === oldDeliveryVal) &&
+    deliveryRows.some((r) => r.tenant_id === "store-b" && r.value === JSON.stringify({ min_order: 30 })) &&
+    img1Rows.length === 2 &&
+    img1Rows.some((r) => r.tenant_id === "legacy" && r.data === oldImgB64) &&
+    img1Rows.some((r) => r.tenant_id === "store-b" && r.data === newImgB64),
+    { ok: tenantBInsertOk, err: tenantBInsertErr, deliveryRows: deliveryRows.map((r) => r.tenant_id), img1Rows: img1Rows.map((r) => r.tenant_id) });
 }
 
 console.log();

@@ -9,8 +9,10 @@ function escapeHtml(str) {
   });
 }
 
-export function renderDashboardHtml(shop = {}, cfg = {}) {
+export function renderDashboardHtml(shop = {}, cfg = {}, tenantPrefix = "") {
   const storeName = shop.name || "TabPOS 云端看板";
+  const apiBase = JSON.stringify(tenantPrefix || "");
+  const storageKeyNote = tenantPrefix ? ` // ${"tabpos_agent_key:" + tenantPrefix}` : "";
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -714,6 +716,8 @@ export function renderDashboardHtml(shop = {}, cfg = {}) {
   <div id="toast" class="toast"></div>
 
   <script>
+    const API_BASE = ${apiBase};
+    const STORAGE_KEY = API_BASE ? ("tabpos_agent_key:" + API_BASE) : "tabpos_agent_key";${storageKeyNote}
     let currentKey = "";
     let currentState = null;
 
@@ -730,17 +734,19 @@ export function renderDashboardHtml(shop = {}, cfg = {}) {
       setTimeout(() => { t.style.display = "none"; }, 2500);
     }
 
-    // Auth Initialization
+    // Auth Initialization（优先读 #key= 片段，不走 URL query 日志；兼容旧 ?key= 书签并在读取后清掉地址栏）
     function initAuth() {
+      const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
       const urlParams = new URLSearchParams(window.location.search);
+      const hashKey = hashParams.get("key");
       const queryKey = urlParams.get("key");
-      if (queryKey) {
-        currentKey = queryKey.trim();
-        localStorage.setItem("tabpos_agent_key", currentKey);
-        // Clean URL to prevent key leakage in address bar
+      if (hashKey || queryKey) {
+        currentKey = (hashKey || queryKey).trim();
+        localStorage.setItem(STORAGE_KEY, currentKey);
+        // Clean URL & hash to prevent key leakage in address bar
         window.history.replaceState({}, document.title, window.location.pathname);
       } else {
-        currentKey = localStorage.getItem("tabpos_agent_key") || "";
+        currentKey = localStorage.getItem(STORAGE_KEY) || "";
       }
 
       if (!currentKey) {
@@ -755,13 +761,13 @@ export function renderDashboardHtml(shop = {}, cfg = {}) {
       const err = document.getElementById("authError");
       if (!input) return;
       try {
-        const res = await fetch("/api/report/verify", {
+        const res = await fetch(API_BASE + "/api/report/verify", {
           headers: { "x-agent-key": input }
         });
         const data = await res.json();
         if (data.ok) {
           currentKey = input;
-          localStorage.setItem("tabpos_agent_key", currentKey);
+          localStorage.setItem(STORAGE_KEY, currentKey);
           document.getElementById("authModal").style.display = "none";
           loadDashboardData();
         } else {
@@ -776,14 +782,15 @@ export function renderDashboardHtml(shop = {}, cfg = {}) {
 
     function logoutKey() {
       if (confirm("确定要退出当前看板登录吗？")) {
-        localStorage.removeItem("tabpos_agent_key");
+        localStorage.removeItem(STORAGE_KEY);
         location.reload();
       }
     }
 
     function copyOneTapUrl() {
       if (!currentKey) return;
-      const url = window.location.origin + window.location.pathname + "?key=" + encodeURIComponent(currentKey);
+      // 使用 hash (#key=...) 而非 ?key=...：浏览器不会把 hash 发给服务器/记入访问日志
+      const url = window.location.origin + window.location.pathname + "#key=" + encodeURIComponent(currentKey);
       navigator.clipboard.writeText(url).then(() => {
         showToast("免密直通链接已复制到剪贴板");
       }).catch(() => {
@@ -795,7 +802,7 @@ export function renderDashboardHtml(shop = {}, cfg = {}) {
     async function loadDashboardData(manual = false) {
       if (!currentKey) return;
       try {
-        const res = await fetch("/api/pos/state", {
+        const res = await fetch(API_BASE + "/api/pos/state", {
           headers: { "x-agent-key": currentKey }
         });
         if (res.status === 403) {
@@ -1016,7 +1023,7 @@ export function renderDashboardHtml(shop = {}, cfg = {}) {
       if (!confirm(confirmMsg)) return;
 
       try {
-        const res = await fetch("/api/pos/command", {
+        const res = await fetch(API_BASE + "/api/pos/command", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",

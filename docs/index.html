@@ -180,10 +180,22 @@ summary{font-size:14px;color:var(--dim)}
 <!-- 不再引入本地里程模块：地址解析/时长/运费全部由后端算（/api/quote 会带回 address_check） -->
 <script>
 const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const PAY_DEFAULT='现金 Cash（送到付）';
+const qsParams = typeof location !== 'undefined' ? new URLSearchParams(location.search || '') : null;
+const storeSlugRaw = qsParams ? (qsParams.get('store') || qsParams.get('s') || '').trim().toLowerCase() : '';
+const storeSlug = /^[a-z0-9][a-z0-9-]{0,39}$/.test(storeSlugRaw) ? storeSlugRaw : '';
+const isSubStore = Boolean(storeSlug && storeSlug !== 'legacy');
+const queryBackend = qsParams ? (qsParams.get('backend') || '').trim() : '';
+const isSafeBackendUrl = (u) => {
+  try {
+    const p = new URL(u);
+    return p.protocol === 'https:' || (p.protocol === 'http:' && (p.hostname === '127.0.0.1' || p.hostname === 'localhost'));
+  } catch { return false; }
+};
 // 下面这份菜单和店名只是"后端读不到时"的兜底（离线预览用）。
 // 线上跑的时候，店名/电话/菜名/价格全都从后端配置读（菜单编辑页改，页面自动跟着变）。
-let MENU=[
+let MENU=isSubStore?[]:[
   {name:'招牌',items:[{id:'a1',name:'海蛎煎',en:'Oyster Omelette',desc:'现点现做',price:12.95},
    {id:'a2',name:'红蟳米糕',en:'Steamed Rice w/ Crab',desc:'',price:32.95},
    {id:'a3',name:'福州鱼丸汤',en:'Fuzhou Fish Ball Soup',desc:'',price:9.95}]},
@@ -197,10 +209,17 @@ let MENU=[
  {name:'饮品',items:[{id:'d1',name:'茉莉花茶',en:'Jasmine Tea',desc:'一壶',price:3.95},
    {id:'d2',name:'王老吉',en:'Herbal Tea',desc:'',price:2.5}]}
 ];
-let SHOP={name:'福州小馆',phone:'917-555-0123',slogan:'现点现做 · 法拉盛 30 分钟送达',notice:''};
+let SHOP=isSubStore?{name:'',phone:'',slogan:'',notice:''}:{name:'福州小馆',phone:'917-555-0123',slogan:'现点现做 · 法拉盛 30 分钟送达',notice:''};
 // 运费一律由后端算；默认就指向线上 Worker，本地调试时用 localStorage('wxmenu_backend') 覆盖
 const DEFAULT_BACKEND='https://nyc-delivery-orders.yanbing2004.workers.dev';
-let cart={},pickup=true,tipRate=0,pickAt='',paySel='',Q=null,acTimer=null,cfg=null,backend=(localStorage.getItem('wxmenu_backend')||DEFAULT_BACKEND).replace(/\/$/,'');
+const savedBackend=(localStorage.getItem('wxmenu_backend')||'').trim();
+const cleanQueryBackend = queryBackend && isSafeBackendUrl(queryBackend) ? queryBackend.replace(/\/$/, '') : '';
+const cleanSavedBackend = savedBackend && isSafeBackendUrl(savedBackend) ? savedBackend.replace(/\/$/, '').replace(/\/s\/[^/]+$/, '') : '';
+const baseBackend = cleanQueryBackend || cleanSavedBackend || DEFAULT_BACKEND;
+let backend = isSubStore
+  ? (baseBackend.replace(/\/s\/[^/]+$/, '') + '/s/' + encodeURIComponent(storeSlug))
+  : (cleanQueryBackend || savedBackend || DEFAULT_BACKEND).replace(/\/$/, '');
+let cart={},pickup=true,tipRate=0,pickAt='',paySel='',Q=null,acTimer=null,cfg=null;
 // 缺字段一律显示 —（以前 Number(v||0) 会把 undefined 变成 $0.00，
 // 顾客看到"合计 $0.00"会以为页坏了）
 const money=v=>Number.isFinite(+v)?'$'+(+v).toFixed(2):'—';
@@ -208,6 +227,14 @@ const subtotal=()=>Math.round(MENU.reduce((s,g)=>s+g.items.reduce((t,it)=>t+(car
 const count=()=>Object.values(cart).reduce((a,b)=>a+b,0);
 
 async function boot(){
+  if(isSubStore){
+    const logo = document.querySelector && document.querySelector('.logo');
+    if(logo){ logo.style.display='none'; logo.alt=''; }
+    if($('tipsNote')) $('tipsNote').style.display='none';
+    if($('addrHint')) $('addrHint').textContent='纽约系统只认英文街名。只送纽约五大区（曼哈顿/布鲁克林/皇后区/布朗克斯/史泰登岛）。配送费以结算为准。';
+    if($('payHint')) $('payHint').textContent='付款方式与到账状态以店内小票为准。';
+    if($('phone') && $('phone').placeholder) $('phone').placeholder='请输入联系电话';
+  }
   $('shopName').textContent=SHOP.name;
   applyDevVisibility();
   renderNotice();renderTips();renderMenu();renderSlots();renderPays();
@@ -217,9 +244,9 @@ async function boot(){
     msg('err','暂时连不上店里服务器，请稍后再试，或直接打电话订餐。');
     refresh(); return;
   }
-  await reloadConfig();
+  const loaded=await reloadConfig();
   renderMenu();
-  refresh();
+  if(loaded!==false) refresh();
 }
 // 顾客页面默认不显示店址/配送费规则；调试时地址栏加 ?debug=1 即可看到
 function applyDevVisibility(){
@@ -230,6 +257,10 @@ function applyDevVisibility(){
 async function reloadConfig(){
   try{
     const c=await fetch(backend+'/api/config').then(r=>r.json());
+    if(!c || c.ok === false){
+      msg('err', (c && c.error) || '店铺不存在或配置加载失败');
+      return false;
+    }
     cfg=c.config;
     // 店名/电话/菜单由后端给（这里是唯一来源，页面里那份只是兜底）
     if(c.shop) SHOP={...SHOP,...c.shop};
@@ -275,13 +306,15 @@ async function reloadConfig(){
     renderSlots();
     renderPays();
     applyDevVisibility();
-    $('shopHint').innerHTML=`✓ 店址：${cfg.restaurant_addr}<br>✓ 规则：${cfg.free_miles} 英里内免费 · 超出每英里 ${money(cfg.per_mile_beyond)}`
+    $('shopHint').innerHTML=`✓ 店址：${esc(cfg.restaurant_addr)}<br>✓ 规则：${cfg.free_miles} 英里内免费 · 超出每英里 ${money(cfg.per_mile_beyond)}`
       +`${cfg.max_miles>0?` · 最远 ${cfg.max_miles} 英里`:' · 不设距离上限'}`;
+    return true;
   }catch(e){
-    $('shopHint').innerHTML='⚠ 读不到后端配置：'+(e.message||e);
+    $('shopHint').innerHTML='⚠ 读不到后端配置：'+esc(e.message||e);
     renderNotice();
     renderSlots();
     renderPays();
+    return false;
   }
 }
 function renderNotice(){
@@ -298,7 +331,7 @@ function renderNotice(){
   box.innerHTML=lines.map(l=>`<p>${l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</p>`).join('');
   box.style.display='';
 }
-function msg(k,t){ $('msgs').innerHTML=`<div class="msg ${k}">${t}</div>` }
+function msg(k,t){ $('msgs').innerHTML=`<div class="msg ${esc(k)}">${esc(t)}</div>` }
 function renderTips(){
   const opts=(cfg&&Array.isArray(cfg.tip_options)&&cfg.tip_options.length)?cfg.tip_options:[0.15,0.18,0.20];
   $('tips').innerHTML=opts.map(r=>`<button class="${tipRate===r?'on':''}" onclick="setTip(${r})">${r*100}%</button>`).join('')
@@ -365,10 +398,18 @@ function renderMenu(){
     const h=document.createElement('div');h.className='cat';h.textContent=g.name;box.appendChild(h);
     g.items.forEach(it=>{
       const q=cart[it.id]||0,d=document.createElement('div');d.className='item';
-      const imgHtml=it.image?`<img class="thumb" src="${backend}${it.image}" alt="${it.name}" loading="lazy" onerror="this.remove()">`:'';
+      let imgSrc = '';
+      if (it.image) {
+        if (it.image.startsWith('/s/')) {
+          try { imgSrc = new URL(backend).origin + it.image; } catch { imgSrc = it.image; }
+        } else {
+          imgSrc = backend + it.image;
+        }
+      }
+      const imgHtml=imgSrc?`<img class="thumb" src="${esc(imgSrc)}" alt="${esc(it.name)}" loading="lazy" onerror="this.remove()">`:'';
       const sub=[it.en,it.desc].filter(Boolean).join(' · ');
-      d.innerHTML=`<b class="nm">${it.name}</b>
-        <div class="row">${imgHtml}<div class="n"><span>${sub}</span></div>
+      d.innerHTML=`<b class="nm">${esc(it.name)}</b>
+        <div class="row">${imgHtml}<div class="n"><span>${esc(sub)}</span></div>
         <div class="price">${money(it.price)}</div>
         <div class="step"><button class="minus" ${q?'':'disabled'}>−</button><span>${q}</span><button class="plus">+</button></div></div>`;
       const th=d.querySelector('.thumb'); if(th) th.onclick=()=>showZoom(th.src);
@@ -510,7 +551,7 @@ $('submit').onclick=async()=>{
           pickAt='';
           renderSlots();
         }
-        $('msgs').innerHTML=`<div class="msg err">${r.error||'下单失败'}</div>`;
+        $('msgs').innerHTML=`<div class="msg err">${esc(r.error||'下单失败')}</div>`;
         $('submit').disabled=false;
         $('submit').textContent='下单';
         return;
