@@ -24,15 +24,51 @@ const check = (n, c, e) => { console.log((c ? "  ✓ " : "  ✗ ") + n + (c || e
 /* ---- 把 node:sqlite 包成 D1 的接口 ---- */
 const db = new DatabaseSync(":memory:");
 db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
+let d1Queries = 0;
 const D1 = {
+  getQueries() { return d1Queries; },
+  resetQueries() { d1Queries = 0; },
+  async batch(stmts) {
+    d1Queries++;
+    db.exec("BEGIN");
+    try {
+      const results = [];
+      for (const stmt of stmts) {
+        const r = stmt._st.run(...(stmt._args || []));
+        results.push({ success: true, meta: { changes: r.changes } });
+      }
+      db.exec("COMMIT");
+      return results;
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+  },
   prepare(sql) {
     const st = db.prepare(sql);
     const api = {
+      _st: st,
       _args: [],
-      bind(...args) { api._args = args; return api; },
-      async first() { const r = st.get(...api._args); return r === undefined ? null : { ...r }; },
-      async all() { return { results: st.all(...api._args).map((r) => ({ ...r })) }; },
-      async run() { const r = st.run(...api._args); return { success: true, meta: { changes: r.changes } }; },
+      bind(...args) {
+        if (args.length > 100)
+          throw new Error("D1_ERROR: too many SQL variables (" + args.length + " > 100)");
+        api._args = args;
+        return api;
+      },
+      async first() {
+        d1Queries++;
+        const r = st.get(...api._args);
+        return r === undefined ? null : { ...r };
+      },
+      async all() {
+        d1Queries++;
+        return { results: st.all(...api._args).map((r) => ({ ...r })) };
+      },
+      async run() {
+        d1Queries++;
+        const r = st.run(...api._args);
+        return { success: true, meta: { changes: r.changes } };
+      },
     };
     return api;
   },
@@ -699,6 +735,188 @@ check("GET /api/pos/state 完整返回丰富快照数据",
   readEnriched.data.state.today.activeTables[0].table === "T01" &&
   readEnriched.data.state.today.topItems[0].name === "海蛎煎",
   readEnriched.data);
+
+console.log("== 15. D1 变量上限 / 查询次数 / 原子发布回归 ==");
+// 15a. 180 道菜（6 类 × 30 道）远超过 100 绑定变量：一次 batch 发布，查询次数要少，图片只存当前菜单里的
+{
+  const bigItems = [];
+  const cats = Array.from({ length: 6 }, (_, ci) => ({ name: `大类${ci + 1}`, ord: ci }));
+  for (let ci = 0; ci < 6; ci++) {
+    for (let ii = 0; ii < 30; ii++) {
+      bigItems.push({
+        id: `big${ci}_${ii}`,
+        name: `大菜${ci}-${ii}`,
+        price: 10 + ii,
+        category: `大类${ci + 1}`,
+        available: 1,
+        publish: 1,
+      });
+    }
+  }
+  const imageIds = ["big0_0", "big1_5", "big2_10", "big5_29"];
+  const payload1Items = bigItems.map((it) => {
+    if (imageIds.includes(it.id)) return { ...it, image: sampleDataUrl };
+    if (it.id === "big3_3") return { ...it, image: "not-a-data-url" };
+    return { ...it };
+  });
+  D1.resetQueries();
+  const pub180 = await agent("/api/pos/publish", { method: "POST", body: {
+    device: "批量发布平板",
+    shop: { companyName: "180 菜测试店", companyPhone: "212-000-0180" },
+    categories: cats,
+    items: payload1Items,
+  }});
+  const pub180Queries = D1.getQueries();
+  check("180 道菜一次发布成功（不触发 D1 100 变量上限），返回条数/图片计数正确、查询数 <= 10",
+    pub180.data.ok === true &&
+    pub180.data.published?.items === 180 &&
+    pub180.data.published?.categories === 6 &&
+    pub180.data.images?.stored === 4 &&
+    pub180.data.images?.skipped === 1 &&
+    pub180Queries <= 10,
+    { status: pub180.status, published: pub180.data.published, images: pub180.data.images, queries: pub180Queries, error: pub180.data.error });
+
+  const cfg180 = (await call("/api/config")).data;
+  const flat180 = cfg180.menu.flatMap((c) => c.items);
+  const cfgIds = new Set(flat180.map((it) => it.id));
+  const all180 = bigItems.every((it) => cfgIds.has(it.id));
+  const imgPathsOk = imageIds.every((id) => {
+    const item = flat180.find((it) => it.id === id);
+    return item && item.image === "/api/menu/image/" + encodeURIComponent(id);
+  });
+  const noImageKeysOk = flat180.every((it) => imageIds.includes(it.id) || !("image" in it));
+  const probedImage = await worker.fetch(new Request("https://api.example.com/api/menu/image/big0_0"), env);
+  check("发布后 /api/config 返回全部 180 道菜，4 张有效图带正确路径，其余菜没有 image 键",
+    all180 && flat180.length === 180 && imgPathsOk && noImageKeysOk && probedImage.status === 200,
+    { count: flat180.length, all180, imgPathsOk, noImageKeysOk, probedImageStatus: probedImage.status });
+
+  // 15b. 再发布：删掉一整类（含一张图）+ 清掉另一道菜的图，不应出现 NOT IN (180 个变量)
+  const payload2Items = bigItems
+    .filter((it) => it.category !== "大类1")
+    .map((it) => {
+      if (it.id === "big2_10" || it.id === "big5_29") return { ...it, image: sampleDataUrl };
+      return { ...it };
+    });
+  D1.resetQueries();
+  const pubDrop = await agent("/api/pos/publish", { method: "POST", body: {
+    device: "批量发布平板",
+    shop: { companyName: "180 菜测试店", companyPhone: "212-000-0180" },
+    categories: cats,
+    items: payload2Items,
+  }});
+  const dropQueries = D1.getQueries();
+  const droppedImgRes = await worker.fetch(new Request("https://api.example.com/api/menu/image/big0_0"), env);
+  const clearedImgRes = await worker.fetch(new Request("https://api.example.com/api/menu/image/big1_5"), env);
+  const keptImgRes = await worker.fetch(new Request("https://api.example.com/api/menu/image/big2_10"), env);
+  check("缩菜单后：被删菜的图和被清掉的图都是 404，保留图仍 200，且绑定参数不超过 100",
+    pubDrop.data.ok === true &&
+    pubDrop.data.published?.items === 150 &&
+    pubDrop.data.images?.stored === 2 &&
+    droppedImgRes.status === 404 &&
+    clearedImgRes.status === 404 &&
+    keptImgRes.status === 200 &&
+    dropQueries <= 10,
+    { status: pubDrop.status, ok: pubDrop.data.ok, published: pubDrop.data.published, images: pubDrop.data.images,
+      dropped: droppedImgRes.status, cleared: clearedImgRes.status, kept: keptImgRes.status, queries: dropQueries, error: pubDrop.data.error });
+}
+
+// 15c. 原子性：batch 里最后一条语句失败时，整次发布回滚，旧 shop/menu/delivery/menu_images 原样保留
+{
+  const basePub = await agent("/api/pos/publish", { method: "POST", body: {
+    device: "原子性基准",
+    shop: { companyName: "原子性基准店", companyPhone: "212-111-2222", companyExtra: "基准口号", taxRate: 0.08875 },
+    categories: [{ name: "基准类", ord: 0 }],
+    items: [
+      { id: "atom_keep", name: "保留菜", price: 9, category: "基准类", available: 1, publish: 1, image: sampleDataUrl },
+    ],
+  }});
+  const setting = (key) => {
+    const r = db.prepare("SELECT value FROM settings WHERE key = ?").get(key);
+    return r ? r.value : null;
+  };
+  const imagesSnap = () => JSON.stringify(
+    db.prepare("SELECT id, mime, data, updated_at FROM menu_images ORDER BY id").all().map((r) => ({ ...r }))
+  );
+  const beforeSnap = {
+    shop: setting("shop"),
+    menu: setting("menu"),
+    delivery: setting("delivery"),
+    pos: setting("pos"),
+    images: imagesSnap(),
+  };
+  const failingDB = {
+    prepare(sql) {
+      if (sql.includes("VALUES ('pos'")) {
+        const failErr = () => { throw new Error("simulated transient D1 failure"); };
+        const failStmt = {
+          _st: { run: failErr },
+          _args: [],
+          bind(...args) { failStmt._args = args; return failStmt; },
+          async first() { failErr(); },
+          async all() { failErr(); },
+          async run() { failErr(); },
+        };
+        return failStmt;
+      }
+      return D1.prepare(sql);
+    },
+    batch(stmts) { return D1.batch(stmts); },
+  };
+  const failRes = await worker.fetch(new Request("https://api.example.com/api/pos/publish", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-agent-key": "test-key" },
+    body: JSON.stringify({
+      device: "原子性失败",
+      shop: { companyName: "不该写入的店", companyPhone: "212-999-9999", companyExtra: "不该写入", taxRate: 0.2 },
+      categories: [{ name: "新类", ord: 0 }],
+      items: [
+        { id: "atom_new", name: "新菜", price: 5, category: "新类", available: 1, publish: 1, image: sampleDataUrl },
+      ],
+    }),
+  }), { ...env, DB: failingDB });
+  const failData = await failRes.json();
+  const afterSnap = {
+    shop: setting("shop"),
+    menu: setting("menu"),
+    delivery: setting("delivery"),
+    pos: setting("pos"),
+    images: imagesSnap(),
+  };
+  const keepImg = await worker.fetch(new Request("https://api.example.com/api/menu/image/atom_keep"), env);
+  const newImg = await worker.fetch(new Request("https://api.example.com/api/menu/image/atom_new"), env);
+  check("batch 中途失败 → 发布拒绝，且 shop/menu/delivery/pos/menu_images 零部分写入",
+    basePub.data.ok === true &&
+    failRes.status >= 400 &&
+    failData.ok === false &&
+    beforeSnap.shop === afterSnap.shop &&
+    beforeSnap.menu === afterSnap.menu &&
+    beforeSnap.delivery === afterSnap.delivery &&
+    beforeSnap.pos === afterSnap.pos &&
+    beforeSnap.images === afterSnap.images &&
+    keepImg.status === 200 &&
+    newImg.status === 404,
+    { status: failRes.status, failData,
+      unchanged: {
+        shop: beforeSnap.shop === afterSnap.shop,
+        menu: beforeSnap.menu === afterSnap.menu,
+        delivery: beforeSnap.delivery === afterSnap.delivery,
+        pos: beforeSnap.pos === afterSnap.pos,
+        images: beforeSnap.images === afterSnap.images,
+      },
+      keepImg: keepImg.status, newImg: newImg.status });
+}
+
+// 15d. 超过 8MB 的请求体：读 raw body 后直接 413，不做 JSON 全量处理
+{
+  const over = await agent("/api/pos/publish", { method: "POST", body: {
+    device: "oversize",
+    items: [{ id: "ov1", name: "超大请求菜", price: 1, category: "x", available: 1 }],
+    padding: "x".repeat(8 * 1024 * 1024 + 1024),
+  }});
+  check("超过 8MB 的发布请求 → HTTP 413 + ok:false",
+    over.status === 413 && over.data && over.data.ok === false,
+    { status: over.status, data: typeof over.data === "string" ? over.data.slice(0, 80) : over.data });
+}
 
 console.log();
 if (fails) { console.log("❌ " + fails + " 项失败"); process.exit(1); }

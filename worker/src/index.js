@@ -355,7 +355,17 @@ export default {
       // 店里那个 App（TabPOS）把菜单和店信息发布上来 —— App 是唯一的后台，
       // 网站只读它发布的内容（云端连不进店里局域网，所以只能 App 主动推）
       if (p === "/api/pos/publish" && request.method === "POST") {
-        const b = await request.json().catch(() => ({}));
+        const MAX_BODY_BYTES = 8 * 1024 * 1024;
+        const declaredLength = Number(request.headers.get("content-length") || 0);
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES)
+          return json({ ok: false, error: "请求体过大（上限 8MB）" }, 413);
+        const rawText = await request.text();
+        if (rawText.length > MAX_BODY_BYTES || (rawText.length * 3 > MAX_BODY_BYTES && new TextEncoder().encode(rawText).length > MAX_BODY_BYTES))
+          return json({ ok: false, error: "请求体过大（上限 8MB）" }, 413);
+        let b = {};
+        if (rawText.trim()) {
+          try { b = JSON.parse(rawText); } catch {}
+        }
         const m = C.buildFromPos(b);
         if (!m.ok) return json({ ok: false, error: m.error }, 400);
 
@@ -410,45 +420,48 @@ export default {
           next.restaurant_addr = s.address;
           next.restaurant = { lat: g.lat, lon: g.lon };
         }
-        await saveSettings(env, next);
-        const shop = hasShop ? await saveRow(env, "shop", { name: s.name, phone: s.phone, slogan: s.slogan, notice: s.notice })
+        const shop = hasShop
+          ? { name: s.name, phone: s.phone, slogan: s.slogan, notice: s.notice }
           : await getShop(env);
-        const menu = await saveRow(env, "menu", m.menu);
 
-        const currentItemIds = [];
-        for (const cat of menu) {
-          for (const it of cat.items) {
-            currentItemIds.push(it.id);
-          }
+        const currentItemIds = new Set();
+        for (const cat of m.menu) {
+          for (const it of cat.items) currentItemIds.add(it.id);
         }
 
         let stored = 0;
         const now = nowISO();
+        const all = m.menu.reduce((n, c) => n + c.items.length, 0);
+        const pub = C.publicMenu(m.menu).reduce((n, c) => n + c.items.length, 0);
+        const meta = { at: now, device: String(b.device || "").slice(0, 40), items: all,
+          categories: m.menu.length, available: pub, skipped: m.dropped || 0 };
+
+        const stmts = [];
+        stmts.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('delivery', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1"
+        ).bind(JSON.stringify(next)));
+        if (hasShop) {
+          stmts.push(env.DB.prepare(
+            "INSERT INTO settings (key, value) VALUES ('shop', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1"
+          ).bind(JSON.stringify(shop)));
+        }
+        stmts.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('menu', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1"
+        ).bind(JSON.stringify(m.menu)));
+        stmts.push(env.DB.prepare("DELETE FROM menu_images"));
         for (const id of currentItemIds) {
-          if (validImages.has(id)) {
-            const img = validImages.get(id);
-            await env.DB.prepare(
-              "INSERT INTO menu_images (id, mime, data, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET mime = ?2, data = ?3, updated_at = ?4"
-            ).bind(id, img.mime, img.data, now).run();
-            stored++;
-          } else {
-            await env.DB.prepare("DELETE FROM menu_images WHERE id = ?1").bind(id).run();
-          }
+          if (!validImages.has(id)) continue;
+          const img = validImages.get(id);
+          stmts.push(env.DB.prepare(
+            "INSERT INTO menu_images (id, mime, data, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET mime = ?2, data = ?3, updated_at = ?4"
+          ).bind(id, img.mime, img.data, now));
+          stored++;
         }
-
-        if (currentItemIds.length === 0) {
-          await env.DB.prepare("DELETE FROM menu_images").run();
-        } else {
-          const placeholders = currentItemIds.map((_, i) => `?${i + 1}`).join(", ");
-          await env.DB.prepare(`DELETE FROM menu_images WHERE id NOT IN (${placeholders})`).bind(...currentItemIds).run();
-        }
-
-        const all = menu.reduce((n, c) => n + c.items.length, 0);
-        const pub = C.publicMenu(menu).reduce((n, c) => n + c.items.length, 0);
-        const meta = { at: nowISO(), device: String(b.device || "").slice(0, 40), items: all,
-          categories: menu.length, available: pub, skipped: m.dropped || 0 };
-        await saveRow(env, "pos", meta);
-        return json({ ok: true, published: meta, shop, menu, images: { stored, skipped } });
+        stmts.push(env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('pos', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1"
+        ).bind(JSON.stringify(meta)));
+        await env.DB.batch(stmts);
+        return json({ ok: true, published: meta, shop, menu: m.menu, images: { stored, skipped } });
       }
 
       // 后台页面的门锁：只验口令对不对，不动任何数据
