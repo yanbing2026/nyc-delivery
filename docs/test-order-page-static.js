@@ -406,8 +406,75 @@ globalThis.fetch = async (u, opts) => {
     els['pickupBox'].style.display === 'block' && els['deliveryBox'].style.display === 'none');
   check('切回自取后时间标签恢复为取餐时间', els['pickLabel'].textContent.includes('取餐时间'), els['pickLabel'].textContent);
 
+  console.log('\n== 8. 多租户 ?store= 隔离与 XSS 防护 ==');
+  {
+    const vm = require('node:vm');
+    const subEls = {};
+    const mkSubEl = (id) => {
+      if (subEls[id]) return subEls[id];
+      const e = mkEl('#' + id);
+      return (subEls[id] = e);
+    };
+    const logoEl = mkEl('img');
+    logoEl.alt = '卤先生';
+    const subStore = { wxmenu_backend: 'https://shop-backend.test' };
+    const subCalls = [];
+    const ctx = vm.createContext({
+      URL,
+      URLSearchParams,
+      console,
+      setTimeout,
+      clearTimeout,
+      fetch: async (u) => {
+        const url = String(u);
+        subCalls.push(url);
+        if (url.endsWith('/s/store-b/api/config')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: false, error: '<img src=x onerror=alert(1)>店铺不存在' }),
+          };
+        }
+        throw new Error('unexpected url: ' + url);
+      },
+      location: { search: '?store=store-b&backend=http://evil.com', href: '' },
+      localStorage: {
+        getItem: (k) => (k in subStore ? subStore[k] : null),
+        setItem: (k, v) => { subStore[k] = String(v); },
+      },
+      prompt: () => '15',
+      document: {
+        title: '',
+        getElementById: (id) => mkSubEl(id),
+        createElement: (t) => mkEl(t),
+        querySelector: (s) => (s === '.logo' ? logoEl : null),
+        querySelectorAll: () => [],
+        documentElement: mkEl('html'),
+        head: mkEl('head'),
+      },
+      WXMenu: globalThis.WXMenu,
+    });
+    ctx.window = ctx;
+    vm.runInContext(code + '\n;window.__SUB={boot, get backend(){return backend}, get MENU(){return MENU}, get SHOP(){return SHOP}};', ctx);
+    await ctx.__SUB.boot();
+    await sleep(30);
+    check('分店 ?store=store-b 拒绝 http://evil.com 并自动拼接 /s/store-b（不被 wxmenu_backend 抢回主店）',
+      ctx.__SUB.backend === 'https://shop-backend.test/s/store-b' &&
+      subCalls.some((u) => u === 'https://shop-backend.test/s/store-b/api/config'),
+      { backend: ctx.__SUB.backend, subCalls });
+    check('分店加载隐藏主店 .logo 与 #tipsNote 且不回退显示主店兜底菜单',
+      logoEl.style.display === 'none' &&
+      mkSubEl('tipsNote').style.display === 'none' &&
+      ctx.__SUB.MENU.length === 0,
+      { logo: logoEl.style.display, tips: mkSubEl('tipsNote').style.display, menuLen: ctx.__SUB.MENU.length });
+    check('配置报错 c.error 经 HTML 转义，不存在 XSS 注入',
+      mkSubEl('msgs').innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;') &&
+      !mkSubEl('msgs').innerHTML.includes('<img'),
+      mkSubEl('msgs').innerHTML);
+  }
+
   console.log();
-  if (fails) { console.log('❌ ' + fails + ' 项失败'); process.exit(1); }
+  if (fails) { console.log('❌ ' + fails + " 项失败"); process.exit(1); }
   console.log('✅ Pages 版点单页（后端桩）全部通过');
 })();
 
