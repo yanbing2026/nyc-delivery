@@ -209,7 +209,7 @@ let MENU=isSubStore?[]:[
  {name:'饮品',items:[{id:'d1',name:'茉莉花茶',en:'Jasmine Tea',desc:'一壶',price:3.95},
    {id:'d2',name:'王老吉',en:'Herbal Tea',desc:'',price:2.5}]}
 ];
-let SHOP=isSubStore?{name:'',phone:'',slogan:'',notice:''}:{name:'福州小馆',phone:'917-555-0123',slogan:'现点现做 · 法拉盛 30 分钟送达',notice:''};
+let SHOP=isSubStore?{name:'加载中…',phone:'',slogan:'',notice:''}:{name:'福州小馆',phone:'917-555-0123',slogan:'现点现做 · 法拉盛 30 分钟送达',notice:''};
 // 运费一律由后端算；默认就指向线上 Worker，本地调试时用 localStorage('wxmenu_backend') 覆盖
 const DEFAULT_BACKEND='https://nyc-delivery-orders.yanbing2004.workers.dev';
 const savedBackend=(localStorage.getItem('wxmenu_backend')||'').trim();
@@ -258,7 +258,7 @@ async function reloadConfig(){
   try{
     const c=await fetch(backend+'/api/config').then(r=>r.json());
     if(!c || c.ok === false){
-      msg('err', (c && c.error) || '店铺不存在或配置加载失败');
+      msg('err', (c && c.error) || (isSubStore ? '店铺加载失败' : '店铺不存在或配置加载失败'));
       return false;
     }
     cfg=c.config;
